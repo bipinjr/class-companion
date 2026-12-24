@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { motion } from "framer-motion";
@@ -69,16 +69,41 @@ export function AttendanceTable() {
     return byStudent;
   }, [allAttendance]);
 
+  // Marks still being saved, so a refresh can't briefly undo one of them.
+  const savingRows = useRef(new Set<string>());
+
   const toggle = async (studentId: string) => {
     if (!selectedId) return;
     const existing = map.get(studentId);
     const newStatus = existing?.status === "present" ? "absent" : "present";
-    if (existing) {
-      await supabase.from("attendance").update({ status: newStatus }).eq("id", existing.id);
-    } else {
-      await supabase.from("attendance").insert({ session_id: selectedId, student_id: studentId, status: newStatus });
+    const rowKey = existing?.id ?? `new-${selectedId}-${studentId}`;
+    if (savingRows.current.has(rowKey)) return;
+    savingRows.current.add(rowKey);
+    const key = ["attendance", selectedId];
+    // Show the new mark at once, and put the old one back if the save fails.
+    await qc.cancelQueries({ queryKey: key });
+    const show = (row: Attendance | null) =>
+      qc.setQueryData<Attendance[]>(key, (list = []) => [
+        ...list.filter((a) => a.student_id !== studentId),
+        ...(row ? [row] : []),
+      ]);
+    const marked = {
+      ...(existing ?? { id: rowKey, session_id: selectedId, student_id: studentId, created_at: new Date().toISOString() }),
+      status: newStatus,
+    } as Attendance;
+    show(marked);
+    const { data: saved, error } = existing
+      ? await supabase.from("attendance").update({ status: newStatus }).eq("id", existing.id).select("id")
+      : await supabase.from("attendance").insert({ session_id: selectedId, student_id: studentId, status: newStatus }).select("id");
+    savingRows.current.delete(rowKey);
+    if (error || !saved?.length) {
+      show(existing ?? null);
+      toast.error(error?.message ?? "Could not save that mark");
+    } else if (!existing) {
+      show({ ...marked, id: saved[0].id });
     }
-    qc.invalidateQueries({ queryKey: ["attendance", selectedId] });
+    if (savingRows.current.size) return;
+    qc.invalidateQueries({ queryKey: key });
     qc.invalidateQueries({ queryKey: ["all-attendance"] });
   };
 
